@@ -75,7 +75,9 @@ export type AppAction =
     }
   | { type: "TRASH_PROGRESS"; trashedSoFar: number }
   | { type: "TRASH_COMPLETE"; trashedKeys: string[] }
-  | { type: "TRASH_ERROR"; error: string }
+  // trashedKeys is set when a batch failed partway, listing what was already
+  // trashed.
+  | { type: "TRASH_ERROR"; error: string; trashedKeys?: string[] }
   | {
       type: "LOAD_SAVED_RESULTS"
       mediaItems: Record<string, GpdMediaItem>
@@ -96,6 +98,33 @@ export type AppAction =
 // ============================================================
 // Reducer
 // ============================================================
+
+function resultsWithoutTrashed(
+  state: Extract<AppState, { status: "trashing" }>,
+  trashedKeys: string[]
+): AppState {
+  const trashedSet = new Set(trashedKeys)
+  const newGroups = state.groups
+    .map((g) => ({
+      ...g,
+      mediaKeys: g.mediaKeys.filter((k) => !trashedSet.has(k)),
+    }))
+    .filter((g) => g.mediaKeys.length >= 2)
+
+  const newMediaItems = { ...state.mediaItems }
+  for (const key of trashedKeys) {
+    delete newMediaItems[key]
+  }
+
+  return {
+    status: "results",
+    mediaItems: newMediaItems,
+    groups: newGroups,
+    totalItems: state.totalItems,
+    bucketsSplit: state.bucketsSplit,
+    accountEmail: state.accountEmail,
+  }
+}
 
 export function appReducer(state: AppState, action: AppAction): AppState {
   switch (action.type) {
@@ -197,32 +226,16 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       if (state.status !== "trashing") return state
       return { ...state, trashedSoFar: action.trashedSoFar }
 
-    case "TRASH_COMPLETE": {
+    case "TRASH_COMPLETE":
       if (state.status !== "trashing") return state
-      const trashedSet = new Set(action.trashedKeys)
-      const newGroups = state.groups
-        .map((g) => ({
-          ...g,
-          mediaKeys: g.mediaKeys.filter((k) => !trashedSet.has(k)),
-        }))
-        .filter((g) => g.mediaKeys.length >= 2)
-
-      const newMediaItems = { ...state.mediaItems }
-      for (const key of action.trashedKeys) {
-        delete newMediaItems[key]
-      }
-
-      return {
-        status: "results",
-        mediaItems: newMediaItems,
-        groups: newGroups,
-        totalItems: state.totalItems,
-        bucketsSplit: state.bucketsSplit,
-        accountEmail: state.accountEmail,
-      }
-    }
+      return resultsWithoutTrashed(state, action.trashedKeys)
 
     case "TRASH_ERROR":
+      // Keep the results after a partial failure so the user can retry the
+      // items that weren't trashed (#133).
+      if (state.status === "trashing" && action.trashedKeys) {
+        return resultsWithoutTrashed(state, action.trashedKeys)
+      }
       return { status: "disconnected", error: action.error }
 
     case "LOAD_SAVED_RESULTS":

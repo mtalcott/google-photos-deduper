@@ -387,24 +387,120 @@ describe("trashItems — chunking", () => {
     expect(progressMsgs[1].itemsProcessed).toBe(500)
     restore()
   })
+})
 
-  it("reports error and stops on first API failure", async () => {
-    mockMoveItemsToTrash.mockRejectedValueOnce(new Error("HTTP 504"))
+// ============================================================
+// Unit tests: trashItems — stalled batches (#133)
+//
+// A batch request that never settles used to leave the UI on
+// "Moved 2,500 of N" forever.
+// ============================================================
+
+describe("trashItems — stalled batches", () => {
+  const hang = () => new Promise(() => {})
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function trashResult(messages: unknown[]) {
+    return messages.find(
+      (m: any) => m.action === "gptkResult" && m.command === "trashItems"
+    ) as any
+  }
+
+  it("retries a chunk that hangs and completes when the retry succeeds", async () => {
+    mockMoveItemsToTrash.mockImplementationOnce(hang)
+
+    const { messages, restore } = collectMessages()
+    const dedupKeys = Array.from({ length: 400 }, (_, i) => `dk-${i}`)
+    const mediaKeysToTrash = dedupKeys.map((k) => `mk-${k}`)
+
+    sendCommand("trashItems", "req-stall-1", { dedupKeys, mediaKeysToTrash })
+
+    // Still waiting on the first attempt just before the timeout
+    await vi.advanceTimersByTimeAsync(59_999)
+    expect(mockMoveItemsToTrash).toHaveBeenCalledTimes(1)
+    expect(trashResult(messages)).toBeUndefined()
+
+    // Timeout, 2s backoff, then the retry and the second chunk succeed
+    await vi.advanceTimersByTimeAsync(1 + 2_000)
+
+    expect(mockMoveItemsToTrash).toHaveBeenCalledTimes(3)
+    expect(mockMoveItemsToTrash.mock.calls[1][0]).toEqual(dedupKeys.slice(0, 250))
+    const result = trashResult(messages)
+    expect(result?.success).toBe(true)
+    expect(result?.data).toEqual({ trashedCount: 400, trashedKeys: mediaKeysToTrash })
+    restore()
+  })
+
+  it("gives up on a chunk that always hangs and reports what was already trashed", async () => {
+    // First chunk succeeds; every attempt at the second chunk hangs.
+    mockMoveItemsToTrash
+      .mockResolvedValueOnce(undefined)
+      .mockImplementation(hang)
+
+    const { messages, restore } = collectMessages()
+    const dedupKeys = Array.from({ length: 600 }, (_, i) => `dk-${i}`)
+    const mediaKeysToTrash = dedupKeys.map((k) => `mk-${k}`)
+
+    sendCommand("trashItems", "req-stall-2", { dedupKeys, mediaKeysToTrash })
+
+    // Three 60s timeouts plus 2s and 4s backoffs.
+    await vi.advanceTimersByTimeAsync(3 * 60_000 + 2_000 + 4_000)
+
+    // 1 call for chunk 1, 3 attempts at chunk 2, chunk 3 never sent
+    expect(mockMoveItemsToTrash).toHaveBeenCalledTimes(4)
+    const result = trashResult(messages)
+    expect(result?.success).toBe(false)
+    expect(result?.error).toMatch(/timed out/i)
+    expect(result?.data).toEqual({
+      trashedCount: 250,
+      trashedKeys: mediaKeysToTrash.slice(0, 250),
+    })
+    restore()
+  })
+
+  it("reports error and stops once a chunk keeps failing", async () => {
+    mockMoveItemsToTrash.mockRejectedValue(new Error("HTTP 504"))
 
     const { messages, restore } = collectMessages()
     const dedupKeys = Array.from({ length: 400 }, (_, i) => `dk-${i}`)
 
     sendCommand("trashItems", "req-4", { dedupKeys, mediaKeysToTrash: [] })
-    await flush()
+    // Two backoffs between the three attempts: 2s + 4s.
+    await vi.advanceTimersByTimeAsync(6_000)
 
-    // Only called once — stops after the first failure
-    expect(mockMoveItemsToTrash).toHaveBeenCalledTimes(1)
+    // Three attempts at the first chunk, then stops — second chunk never sent
+    expect(mockMoveItemsToTrash).toHaveBeenCalledTimes(3)
 
     const result = messages.find(
       (m: any) => m.action === "gptkResult" && m.command === "trashItems"
     ) as any
     expect(result?.success).toBe(false)
     expect(result?.error).toContain("HTTP 504")
+    restore()
+  })
+
+  it("retries a restore chunk that hangs", async () => {
+    mockRestoreFromTrash.mockImplementationOnce(hang)
+
+    const { messages, restore } = collectMessages()
+    const dedupKeys = Array.from({ length: 100 }, (_, i) => `dk-${i}`)
+
+    sendCommand("restoreItems", "req-stall-3", { dedupKeys })
+    await vi.advanceTimersByTimeAsync(60_000 + 2_000)
+
+    expect(mockRestoreFromTrash).toHaveBeenCalledTimes(2)
+    const result = messages.find(
+      (m: any) => m.action === "gptkResult" && m.command === "restoreItems"
+    ) as any
+    expect(result?.success).toBe(true)
+    expect(result?.data?.restoredCount).toBe(100)
     restore()
   })
 })

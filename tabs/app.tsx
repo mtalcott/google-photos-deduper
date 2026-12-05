@@ -116,6 +116,13 @@ export default function App() {
     }
   } | null>(null)
 
+  // Shown when a trash run stopped partway and left the rest in the results.
+  // undo covers the items that did move, if any.
+  const [trashFailure, setTrashFailure] = useState<{
+    message: string
+    undo: typeof undoData
+  } | null>(null)
+
   // Refs to capture pre-trash data for undo
   const preTrashSnapshotRef = useRef<{
     mediaItems: Record<string, GpdMediaItem>
@@ -353,10 +360,35 @@ export default function App() {
                 pendingDedupKeysRef.current = null
               }
             } else {
+              const partial = result.data as
+                | { trashedCount: number; trashedKeys: string[] }
+                | undefined
+              console.error("[GPD] trash failed:", result.error)
               dispatch({
                 type: "TRASH_ERROR",
-                error: result.error || "Trash failed"
+                error: result.error || "Trash failed",
+                trashedKeys: partial?.trashedKeys
               })
+              if (partial) {
+                const pending = pendingDedupKeysRef.current ?? []
+                const moved = partial.trashedCount
+                setTrashFailure({
+                  message:
+                    moved > 0
+                      ? `Moved ${moved.toLocaleString()} of ${pending.length.toLocaleString()} items to trash before Google Photos stopped accepting requests. You can retry the rest.`
+                      : "No items were moved to trash because Google Photos stopped accepting requests. You can try again.",
+                  undo:
+                    moved > 0 && preTrashSnapshotRef.current
+                      ? {
+                          dedupKeys: pending.slice(0, moved),
+                          count: moved,
+                          snapshot: preTrashSnapshotRef.current
+                        }
+                      : null
+                })
+              }
+              preTrashSnapshotRef.current = null
+              pendingDedupKeysRef.current = null
             }
           } else if (result.command === "restoreItems") {
             if (!result.success) {
@@ -695,6 +727,7 @@ export default function App() {
     if (!trashConfirm || state.status !== "results") return
     const { dedupKeys, mediaKeysToTrash } = trashConfirm
     setTrashConfirm(null)
+    setTrashFailure(null)
 
     const requestId = generateRequestId()
 
@@ -736,29 +769,43 @@ export default function App() {
     currentScanRequestIdRef.current = null
     resultChunksRef.current = {}
     dispatch({ type: "RESET" })
+    setTrashFailure(null)
     healthCheckAttemptsRef.current = 0
     sendToServiceWorker({ app: APP_ID, action: "healthCheck" })
   }, [clearFetchWatchdog])
 
+  const restoreTrashed = useCallback(
+    (undo: NonNullable<typeof undoData>) => {
+      // Optimistically restore the UI to the pre-trash state
+      dispatch({
+        type: "RESTORE_SNAPSHOT",
+        mediaItems: undo.snapshot.mediaItems,
+        groups: undo.snapshot.groups,
+        totalItems: undo.snapshot.totalItems
+      })
+      // Call GPTK to restore from trash
+      sendToServiceWorker({
+        app: APP_ID,
+        action: "gptkCommand",
+        command: "restoreItems",
+        requestId: generateRequestId(),
+        args: { dedupKeys: undo.dedupKeys }
+      })
+    },
+    []
+  )
+
   const handleUndo = useCallback(() => {
     if (!undoData) return
-    // Optimistically restore the UI to the pre-trash state
-    dispatch({
-      type: "RESTORE_SNAPSHOT",
-      mediaItems: undoData.snapshot.mediaItems,
-      groups: undoData.snapshot.groups,
-      totalItems: undoData.snapshot.totalItems
-    })
-    // Call GPTK to restore from trash
-    sendToServiceWorker({
-      app: APP_ID,
-      action: "gptkCommand",
-      command: "restoreItems",
-      requestId: generateRequestId(),
-      args: { dedupKeys: undoData.dedupKeys }
-    })
+    restoreTrashed(undoData)
     setUndoData(null)
-  }, [undoData])
+  }, [undoData, restoreTrashed])
+
+  const handleUndoPartialTrash = useCallback(() => {
+    if (!trashFailure?.undo) return
+    restoreTrashed(trashFailure.undo)
+    setTrashFailure(null)
+  }, [trashFailure, restoreTrashed])
 
   const handleUndoClose = useCallback(() => {
     setUndoData(null)
@@ -952,6 +999,38 @@ export default function App() {
           </Button>
         </DialogActions>
       </Dialog>
+
+      <Snackbar
+        open={!!trashFailure}
+        autoHideDuration={null}
+        // Ignore click-away so the next click in the results doesn't hide it
+        onClose={(_, reason) => {
+          if (reason !== "clickaway") setTrashFailure(null)
+        }}
+        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}>
+        <Alert
+          severity="warning"
+          action={
+            <>
+              {trashFailure?.undo && (
+                <Button
+                  color="inherit"
+                  size="small"
+                  onClick={handleUndoPartialTrash}>
+                  Undo
+                </Button>
+              )}
+              <IconButton
+                size="small"
+                color="inherit"
+                onClick={() => setTrashFailure(null)}>
+                <CloseIcon fontSize="small" />
+              </IconButton>
+            </>
+          }>
+          {trashFailure?.message}
+        </Alert>
+      </Snackbar>
 
       {/* Undo trash snackbar */}
       <Snackbar

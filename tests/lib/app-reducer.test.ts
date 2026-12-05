@@ -247,6 +247,44 @@ describe("TRASH_COMPLETE", () => {
 })
 
 // ============================================================
+// TRASH_ERROR — partial failure keeps the remaining results (#133)
+// ============================================================
+
+describe("TRASH_ERROR", () => {
+  it("returns to results without the items trashed before the failure", () => {
+    const next = appReducer(trashingState, {
+      type: "TRASH_ERROR",
+      error: "Trash chunk 2/2 timed out after 60s",
+      trashedKeys: ["img2"],
+    })
+    expect(next.status).toBe("results")
+    if (next.status === "results") {
+      expect("img2" in next.mediaItems).toBe(false)
+      expect(next.groups.map((g) => g.id)).toEqual(["g2"])
+      expect(next.totalItems).toBe(4)
+    }
+  })
+
+  it("keeps every result when nothing was trashed yet", () => {
+    const next = appReducer(trashingState, {
+      type: "TRASH_ERROR",
+      error: "Trash chunk 1/1 timed out after 60s",
+      trashedKeys: [],
+    })
+    expect(next.status).toBe("results")
+    if (next.status === "results") expect(next.groups).toEqual(groups)
+  })
+
+  it("enters disconnected state when progress is unknown", () => {
+    const next = appReducer(trashingState, {
+      type: "TRASH_ERROR",
+      error: "Google Photos tab not found. Please open photos.google.com.",
+    })
+    expect(next.status).toBe("disconnected")
+  })
+})
+
+// ============================================================
 // RESTORE_SNAPSHOT
 // ============================================================
 

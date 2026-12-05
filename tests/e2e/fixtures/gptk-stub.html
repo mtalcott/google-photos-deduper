@@ -24,6 +24,7 @@
 
   Force failure for any command by setting:
     window.__gptkOverrides = { trashItems: { success: false, error: "..." } }
+  Add trashedCount to trashItems to simulate a partial failure.
 -->
 <html lang="en">
 <head>
@@ -69,7 +70,7 @@
       })
     }
 
-    function replyError(command, requestId, error) {
+    function replyError(command, requestId, error, data) {
       window.postMessage({
         app: APP_ID,
         action: "gptkResult",
@@ -77,6 +78,7 @@
         requestId,
         success: false,
         error,
+        ...(data !== undefined ? { data } : {}),
       })
     }
 
@@ -135,13 +137,22 @@
 
     async function handleTrashItems(command, requestId, args) {
       const override = window.__gptkOverrides[command]
-      if (override && override.success === false) {
-        replyError(command, requestId, override.error || "Stub: trashItems failed")
-        return
-      }
-
       const dedupKeys = (args && args.dedupKeys) || []
       const mediaKeysToTrash = (args && args.mediaKeysToTrash) || dedupKeys
+
+      if (override && override.success === false) {
+        // trashedCount simulates a run that failed after that many items,
+        // reported the way the real command script does (#133).
+        const partial =
+          override.trashedCount !== undefined
+            ? {
+                trashedCount: override.trashedCount,
+                trashedKeys: mediaKeysToTrash.slice(0, override.trashedCount),
+              }
+            : undefined
+        replyError(command, requestId, override.error || "Stub: trashItems failed", partial)
+        return
+      }
 
       // Emit one gptkProgress per completed batch (mirroring real GPTK behaviour)
       for (let i = BATCH_SIZE; i < dedupKeys.length; i += BATCH_SIZE) {
