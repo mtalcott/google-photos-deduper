@@ -387,29 +387,6 @@ describe("trashItems — chunking", () => {
     expect(progressMsgs[1].itemsProcessed).toBe(500)
     restore()
   })
-
-  it("reports error and stops once a chunk keeps failing", async () => {
-    vi.useFakeTimers()
-    mockMoveItemsToTrash.mockRejectedValue(new Error("HTTP 504"))
-
-    const { messages, restore } = collectMessages()
-    const dedupKeys = Array.from({ length: 400 }, (_, i) => `dk-${i}`)
-
-    sendCommand("trashItems", "req-4", { dedupKeys, mediaKeysToTrash: [] })
-    // Two backoffs between the three attempts: 2s + 4s.
-    await vi.advanceTimersByTimeAsync(6_000)
-
-    // Three attempts at the first chunk, then stops — second chunk never sent
-    expect(mockMoveItemsToTrash).toHaveBeenCalledTimes(3)
-
-    const result = messages.find(
-      (m: any) => m.action === "gptkResult" && m.command === "trashItems"
-    ) as any
-    expect(result?.success).toBe(false)
-    expect(result?.error).toContain("HTTP 504")
-    restore()
-    vi.useRealTimers()
-  })
 })
 
 // ============================================================
@@ -485,6 +462,27 @@ describe("trashItems — stalled batches", () => {
       trashedCount: 250,
       trashedKeys: mediaKeysToTrash.slice(0, 250),
     })
+    restore()
+  })
+
+  it("reports error and stops once a chunk keeps failing", async () => {
+    mockMoveItemsToTrash.mockRejectedValue(new Error("HTTP 504"))
+
+    const { messages, restore } = collectMessages()
+    const dedupKeys = Array.from({ length: 400 }, (_, i) => `dk-${i}`)
+
+    sendCommand("trashItems", "req-4", { dedupKeys, mediaKeysToTrash: [] })
+    // Two backoffs between the three attempts: 2s + 4s.
+    await vi.advanceTimersByTimeAsync(6_000)
+
+    // Three attempts at the first chunk, then stops — second chunk never sent
+    expect(mockMoveItemsToTrash).toHaveBeenCalledTimes(3)
+
+    const result = messages.find(
+      (m: any) => m.action === "gptkResult" && m.command === "trashItems"
+    ) as any
+    expect(result?.success).toBe(false)
+    expect(result?.error).toContain("HTTP 504")
     restore()
   })
 
