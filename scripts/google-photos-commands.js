@@ -11,6 +11,13 @@ const GPD_APP_ID = "GPD"
 // Matches GPTK's default operationSize. Large single requests cause HTTP 504.
 const BATCH_SIZE = 250
 
+// A batch request can hang without ever rejecting, which froze trash progress
+// at a multiple of BATCH_SIZE forever (fixes #133). Each batch gets a timeout
+// and a few attempts with exponential backoff (2s, 4s) before we give up.
+const CHUNK_TIMEOUT_MS = 60_000
+const CHUNK_MAX_ATTEMPTS = 3
+const CHUNK_RETRY_BASE_MS = 2_000
+
 function postResult(command, requestId, data) {
   window.postMessage({
     app: GPD_APP_ID,
@@ -22,14 +29,16 @@ function postResult(command, requestId, data) {
   })
 }
 
-function postError(command, requestId, error) {
+// data is optional; a failed batch operation uses it to report partial progress.
+function postError(command, requestId, error, data) {
   window.postMessage({
     app: GPD_APP_ID,
     action: "gptkResult",
     command,
     requestId,
     success: false,
-    error: String(error)
+    error: String(error),
+    ...(data !== undefined ? { data } : {})
   })
 }
 
@@ -84,6 +93,36 @@ function chunkArray(arr, size) {
   return chunks
 }
 
+function withTimeout(promise, ms, message) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
+// Runs one batch request, retrying on failure or timeout. A timed-out request
+// can't be aborted, so a retry may overlap it.
+async function withRetry(request, label) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await withTimeout(
+        request(),
+        CHUNK_TIMEOUT_MS,
+        `${label} timed out after ${CHUNK_TIMEOUT_MS / 1000}s`
+      )
+    } catch (error) {
+      if (attempt >= CHUNK_MAX_ATTEMPTS) throw error
+      const delay = CHUNK_RETRY_BASE_MS * 2 ** (attempt - 1)
+      console.warn(
+        `[GPD] ${label} failed (attempt ${attempt}/${CHUNK_MAX_ATTEMPTS}), retrying in ${delay / 1000}s:`,
+        error
+      )
+      await new Promise((resolve) => setTimeout(resolve, delay))
+    }
+  }
+}
+
 // ============================================================
 // Command: getAllMediaItems
 // Fetches all media items from the library via GPTK pagination.
@@ -105,22 +144,6 @@ async function getAllMediaItems(requestId, args) {
   // items" indefinitely. A timeout lets us surface a real error to the user.
   const PAGE_TIMEOUT_MS = 60_000
 
-  function withTimeout(promise, ms, label) {
-    let timer
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(
-        () =>
-          reject(
-            new Error(
-              `${label} timed out after ${Math.round(ms / 1000)}s. Google's API likely stalled — please re-scan.`
-            )
-          ),
-        ms
-      )
-    })
-    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
-  }
-
   try {
     let nextPageId = null
     const mediaItems = []
@@ -138,7 +161,7 @@ async function getAllMediaItems(requestId, args) {
       const page = await withTimeout(
         gptkApi.getItemsByTakenDate(null, null, nextPageId),
         PAGE_TIMEOUT_MS,
-        "Fetching page from Google Photos"
+        `Fetching page from Google Photos timed out after ${PAGE_TIMEOUT_MS / 1000}s. Google's API likely stalled — please re-scan.`
       )
       if (!page) {
         console.warn("GPD: Empty page response, stopping pagination")
@@ -210,9 +233,10 @@ async function trashItems(requestId, args) {
     return
   }
 
+  const mediaKeysToTrash = args.mediaKeysToTrash || []
+  let trashed = 0
   try {
     const dedupKeys = args.dedupKeys
-    const mediaKeysToTrash = args.mediaKeysToTrash || []
     const total = dedupKeys.length
     const chunks = chunkArray(dedupKeys, BATCH_SIZE)
     console.log(
@@ -220,10 +244,12 @@ async function trashItems(requestId, args) {
     )
 
     // Chunk to avoid HTTP 504 Gateway Timeout on large batches (fixes #107).
-    let trashed = 0
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i]
-      await api.moveItemsToTrash(chunk)
+      await withRetry(
+        () => api.moveItemsToTrash(chunk),
+        `Trash chunk ${i + 1}/${chunks.length}`
+      )
       trashed += chunk.length
       console.log(
         `[GPD] trash chunk ${i + 1}/${chunks.length}: ${trashed}/${total} done`
@@ -243,7 +269,13 @@ async function trashItems(requestId, args) {
     })
   } catch (error) {
     console.error("[GPD] trash error:", error)
-    postError("trashItems", requestId, error)
+    // Chunks before the failing one were trashed. mediaKeysToTrash is built
+    // in step with dedupKeys, so its first `trashed` entries are those items;
+    // the app drops them from the results and keeps the rest.
+    postError("trashItems", requestId, error, {
+      trashedCount: trashed,
+      trashedKeys: mediaKeysToTrash.slice(0, trashed)
+    })
   }
 }
 
@@ -277,7 +309,10 @@ async function restoreItems(requestId, args) {
     let restored = 0
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i]
-      await api.restoreFromTrash(chunk)
+      await withRetry(
+        () => api.restoreFromTrash(chunk),
+        `Restore chunk ${i + 1}/${chunks.length}`
+      )
       restored += chunk.length
       console.log(
         `[GPD] restore chunk ${i + 1}/${chunks.length}: ${restored}/${total} done`
