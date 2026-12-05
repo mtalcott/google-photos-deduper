@@ -205,6 +205,52 @@ test("shows error state when trashItems fails", async () => {
 })
 
 // ============================================================
+// Error: partial trash failure keeps the remaining results (#133)
+// ============================================================
+
+test("keeps the remaining results when trash fails partway, and undo restores them", async () => {
+  await clearStorage(context)
+
+  // 3 groups × 101 items, one kept per group → 300 to trash. Failing after
+  // the first 250 empties two groups and leaves part of the third.
+  const { groups, mediaItems } = makeGroups(3, 101)
+  await injectScanResults(context, groups, mediaItems, Object.keys(mediaItems).length)
+
+  const stub = await openGptkStubPage(context, {
+    trashItems: {
+      success: false,
+      error: "Trash chunk 2/2 timed out after 60s",
+      trashedCount: 250,
+    },
+  })
+  const page = await openAppTab(context, extensionId)
+
+  await expect(page.getByText("3 Duplicate Groups Found")).toBeVisible({ timeout: 8_000 })
+
+  await page.getByRole("button", { name: /Move \d+ Duplicates? to Trash/i }).click()
+  await page.getByRole("button", { name: /Move to Trash/i }).last().click()
+
+  // Back on the results, not the disconnected screen
+  await expect(
+    page.getByText(/Moved 250 of 300 items to trash before Google Photos stopped accepting requests/)
+  ).toBeVisible({ timeout: 10_000 })
+  await expect(page.getByText("1 Duplicate Group Found")).toBeVisible()
+  await expect(page.getByRole("button", { name: /Retry Connection/i })).not.toBeVisible()
+
+  // A stray click in the results doesn't hide the warning
+  await page.getByText("1 Duplicate Group Found").click()
+  await expect(page.getByText(/Moved 250 of 300/)).toBeVisible()
+
+  // Undo puts back the 250 that moved
+  await page.getByRole("button", { name: /undo/i }).click()
+  await expect(page.getByText("3 Duplicate Groups Found")).toBeVisible({ timeout: 10_000 })
+  await expect(page.getByText(/Moved 250 of 300/)).not.toBeVisible()
+
+  await stub.close()
+  await page.close()
+})
+
+// ============================================================
 // Cancel: dismiss confirm dialog without trashing
 // ============================================================
 

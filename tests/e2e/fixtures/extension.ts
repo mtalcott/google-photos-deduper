@@ -195,7 +195,7 @@ const gptkStubHtml = fs.readFileSync(
  * Set `success: false` to force a command to fail.
  */
 export interface GptkOverrides {
-  trashItems?: { success: false; error: string }
+  trashItems?: { success: false; error: string; trashedCount?: number }
   restoreItems?: { success: false; error: string }
   [command: string]: { success: false; error: string } | { data: unknown } | undefined
 }
