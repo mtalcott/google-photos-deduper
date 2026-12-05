@@ -116,6 +116,9 @@ export default function App() {
     }
   } | null>(null)
 
+  // Shown when a trash run stopped partway and left the rest in the results
+  const [trashFailure, setTrashFailure] = useState<string | null>(null)
+
   // Refs to capture pre-trash data for undo
   const preTrashSnapshotRef = useRef<{
     mediaItems: Record<string, GpdMediaItem>
@@ -353,10 +356,22 @@ export default function App() {
                 pendingDedupKeysRef.current = null
               }
             } else {
+              const partial = result.data as
+                | { trashedCount: number; trashedKeys: string[] }
+                | undefined
               dispatch({
                 type: "TRASH_ERROR",
-                error: result.error || "Trash failed"
+                error: result.error || "Trash failed",
+                trashedKeys: partial?.trashedKeys
               })
+              if (partial) {
+                const total = pendingDedupKeysRef.current?.length ?? 0
+                setTrashFailure(
+                  `Moved ${partial.trashedCount.toLocaleString()} of ${total.toLocaleString()} items to trash. Google Photos stopped responding; you can retry the rest.`
+                )
+              }
+              preTrashSnapshotRef.current = null
+              pendingDedupKeysRef.current = null
             }
           } else if (result.command === "restoreItems") {
             if (!result.success) {
@@ -952,6 +967,16 @@ export default function App() {
           </Button>
         </DialogActions>
       </Dialog>
+
+      <Snackbar
+        open={!!trashFailure}
+        autoHideDuration={null}
+        onClose={() => setTrashFailure(null)}
+        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}>
+        <Alert severity="warning" onClose={() => setTrashFailure(null)}>
+          {trashFailure}
+        </Alert>
+      </Snackbar>
 
       {/* Undo trash snackbar */}
       <Snackbar
