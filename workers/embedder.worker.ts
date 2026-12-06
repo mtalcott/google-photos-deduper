@@ -18,8 +18,11 @@
 //   { type: "detectionResults", groups: number[][] }
 
 import { ImageEmbedder } from "@mediapipe/tasks-vision";
+import { createImageEmbedderWithFallback } from "../lib/embedder-helpers";
 
 let embedder: ImageEmbedder | null = null;
+let reusableCanvas: OffscreenCanvas | null = null;
+let reusableCtx: OffscreenCanvasRenderingContext2D | null = null;
 
 self.addEventListener("message", async (event: MessageEvent) => {
   const { type, data } = event.data;
@@ -42,12 +45,12 @@ self.addEventListener("message", async (event: MessageEvent) => {
         wasmBinaryPath: wasmBinaryUrl,
       };
 
-      embedder = await ImageEmbedder.createFromOptions(vision, {
-        baseOptions: { modelAssetBuffer: new Uint8Array(modelBuffer) },
-        quantize: false,
-        l2Normalize: true,
-        runningMode: "IMAGE",
-      });
+      const created = await createImageEmbedderWithFallback(
+        ImageEmbedder.createFromOptions.bind(ImageEmbedder),
+        vision,
+        modelBuffer,
+      );
+      embedder = created.embedder;
 
       self.postMessage({ type: "ready" });
     } catch (e) {
@@ -65,8 +68,17 @@ self.addEventListener("message", async (event: MessageEvent) => {
     for (const { localIdx, blob } of items) {
       try {
         const bitmap = await createImageBitmap(blob);
-        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-        const ctx = canvas.getContext("2d")!;
+        if (!reusableCanvas) {
+          reusableCanvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+          reusableCtx = reusableCanvas.getContext("2d")!;
+        } else if (
+          reusableCanvas.width !== bitmap.width ||
+          reusableCanvas.height !== bitmap.height
+        ) {
+          reusableCanvas.width = bitmap.width;
+          reusableCanvas.height = bitmap.height;
+        }
+        const ctx = reusableCtx!;
         ctx.drawImage(bitmap, 0, 0);
         const imageData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
 
