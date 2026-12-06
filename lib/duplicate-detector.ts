@@ -95,9 +95,20 @@ function setCachedEmbedding(
   key: string,
   embedding: Float32Array,
 ): void {
+  setCachedEmbeddingsBatch(db, [{ key, embedding }]);
+}
+
+export function setCachedEmbeddingsBatch(
+  db: IDBDatabase,
+  entries: Array<{ key: string; embedding: Float32Array }>,
+): void {
+  if (entries.length === 0) return;
   try {
     const tx = db.transaction(EMBEDDING_STORE, "readwrite");
-    tx.objectStore(EMBEDDING_STORE).put(embedding.buffer.slice(0), key);
+    const store = tx.objectStore(EMBEDDING_STORE);
+    for (const { key, embedding } of entries) {
+      store.put(embedding.buffer.slice(0), key);
+    }
   } catch {
     // Ignore cache write errors — cache is best-effort
   }
@@ -704,7 +715,7 @@ async function fetchThumbnails(
   onProgress?: ProgressCallback,
   signal?: AbortSignal,
 ): Promise<(Blob | null)[]> {
-  const concurrency = 10;
+  const concurrency = 20;
   const fetchTimeoutMs = 8000;
   const blobs: (Blob | null)[] = new Array(items.length).fill(null);
   let completed = 0;
@@ -894,6 +905,7 @@ async function computeEmbeddings(
       workers.forEach((w) => {
         w.onmessage = (e) => {
           if (e.data.type !== "results") return;
+          const batchToCache: Array<{ key: string; embedding: Float32Array }> = [];
           for (const { localIdx, embedding } of e.data.results as Array<{
             localIdx: number;
             embedding: ArrayBuffer;
@@ -901,11 +913,11 @@ async function computeEmbeddings(
             const idx = toCompute[localIdx].idx;
             const emb = new Float32Array(embedding);
             newEmbeddings.set(idx, emb);
-            // Write to cache immediately — don't wait for all workers to finish.
-            // If the scan is cancelled or the tab is closed mid-run, embeddings
-            // computed so far are preserved and won't need recomputing next time.
-            if (db) setCachedEmbedding(db, keys[idx], emb);
+            batchToCache.push({ key: keys[idx], embedding: emb });
           }
+          // Write each worker batch in one IndexedDB transaction — preserves
+          // partial progress on cancel/reload without 1-transaction-per-photo overhead.
+          if (db) setCachedEmbeddingsBatch(db, batchToCache);
           completedItems += e.data.results.length;
           onProgress?.({
             phase: "computing_embeddings",
