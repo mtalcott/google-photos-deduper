@@ -86,8 +86,45 @@ function chunkArray(arr, size) {
 
 // ============================================================
 // Command: getAllMediaItems
-// Fetches all media items from the library via GPTK pagination.
+// Fetches media items from the library via GPTK pagination,
+// optionally bounded by args.dateRange ({ from, to } ISO dates).
 // ============================================================
+
+/**
+ * Parses an ISO date string (YYYY-MM-DD or full ISO timestamp) into an epoch
+ * millisecond bound in local time.
+ *
+ * @param {string | undefined} value
+ * @param {"start" | "end"} boundary
+ * @returns {number | null}
+ */
+function parseDateBound(value, boundary) {
+  if (!value || typeof value !== "string") return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed)
+  if (match) {
+    const year = Number(match[1])
+    const month = Number(match[2])
+    const day = Number(match[3])
+    const date =
+      boundary === "start"
+        ? new Date(year, month - 1, day, 0, 0, 0, 0)
+        : new Date(year, month - 1, day, 23, 59, 59, 999)
+    if (
+      date.getFullYear() !== year ||
+      date.getMonth() !== month - 1 ||
+      date.getDate() !== day
+    ) {
+      return null
+    }
+    return date.getTime()
+  }
+
+  const parsed = Date.parse(trimmed)
+  return Number.isFinite(parsed) ? parsed : null
+}
 
 async function getAllMediaItems(requestId, args) {
   const gptkApi = window.gptkApi
@@ -122,7 +159,18 @@ async function getAllMediaItems(requestId, args) {
   }
 
   try {
+    const fromMs = parseDateBound(args?.dateRange?.from, "start")
+    const toMs = parseDateBound(args?.dateRange?.to, "end")
+
+    // Inverted range cannot match any items; skip API calls altogether.
+    if (fromMs !== null && toMs !== null && fromMs > toMs) {
+      postResultChunked("getAllMediaItems", requestId, [])
+      return
+    }
+
     let nextPageId = null
+    let isFirstPage = true
+    let reachedLowerBound = false
     const mediaItems = []
 
     // Accounts after the first are addressed via a /u/{index}/ path prefix;
@@ -132,20 +180,40 @@ async function getAllMediaItems(requestId, args) {
 
     // Page through the taken-date timeline (lcxiM). The upload-date listing
     // (EzkLib) is rejected by Google for some accounts with an empty error
-    // envelope (#152). Detection always runs on the whole library, so the
-    // listing order only affects fetch speed.
+    // envelope (#152). When dateRange.to is set, pass it on the first page so
+    // pagination starts directly at that upper bound; when dateRange.from is
+    // set, stop paging once taken dates fall before it.
     do {
       const page = await withTimeout(
-        gptkApi.getItemsByTakenDate(null, null, nextPageId),
+        gptkApi.getItemsByTakenDate(
+          isFirstPage ? toMs : null,
+          null,
+          nextPageId
+        ),
         PAGE_TIMEOUT_MS,
         "Fetching page from Google Photos"
       )
+      isFirstPage = false
       if (!page) {
         console.warn("GPD: Empty page response, stopping pagination")
         break
       }
       if (page.items && page.items.length > 0) {
         for (const item of page.items) {
+          const hasValidTs =
+            Number.isFinite(item.timestamp) && item.timestamp > 0
+
+          if (toMs !== null && (!hasValidTs || item.timestamp > toMs)) {
+            continue
+          }
+          if (fromMs !== null) {
+            if (!hasValidTs) continue
+            if (item.timestamp < fromMs) {
+              reachedLowerBound = true
+              continue
+            }
+          }
+
           mediaItems.push({
             mediaKey: item.mediaKey,
             dedupKey: item.dedupKey,
@@ -171,7 +239,9 @@ async function getAllMediaItems(requestId, args) {
       // taken date, so the last item of the page is the oldest seen so far.
       // Only finite, non-zero values are sent — some items carry no usable date
       // and would otherwise render as 1 Jan 1970.
-      const oldest = mediaItems[mediaItems.length - 1]
+      const oldest = page.items?.length
+        ? page.items[page.items.length - 1]
+        : mediaItems[mediaItems.length - 1]
       const position = {}
       if (oldest && Number.isFinite(oldest.timestamp) && oldest.timestamp > 0)
         position.oldestTakenAt = oldest.timestamp
@@ -183,7 +253,7 @@ async function getAllMediaItems(requestId, args) {
         undefined,
         position
       )
-    } while (nextPageId)
+    } while (nextPageId && !reachedLowerBound)
 
     postResultChunked("getAllMediaItems", requestId, mediaItems)
   } catch (error) {

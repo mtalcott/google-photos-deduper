@@ -744,3 +744,182 @@ describe("getAllMediaItems — listing source", () => {
     restore()
   })
 })
+
+
+// ============================================================
+// getAllMediaItems — dateRange filtering
+// ============================================================
+
+describe("getAllMediaItems — dateRange filtering", () => {
+  afterEach(() => {
+    delete (window as any).gptkApi
+  })
+
+  const makeItem = (mediaKey: string, timestamp: number | undefined) => ({
+    mediaKey,
+    dedupKey: `dk-${mediaKey}`,
+    thumb: `https://thumb/${mediaKey}`,
+    timestamp,
+    creationTimestamp: timestamp ?? 0,
+  })
+
+  it("passes null upper bound and returns all items when dateRange is omitted", async () => {
+    const takenDate = vi.fn().mockResolvedValueOnce({
+      items: [makeItem("a", 2000), makeItem("b", 1000)],
+      nextPageId: null,
+    })
+    ;(window as any).gptkApi = { getItemsByTakenDate: takenDate }
+
+    const { messages, restore } = collectMessages()
+    sendCommand("getAllMediaItems", "req-dr-none", {})
+    await flush()
+
+    expect(takenDate).toHaveBeenCalledWith(null, null, null)
+    expect(findMediaItemsResult(messages)?.data.map((i: any) => i.mediaKey)).toEqual(["a", "b"])
+    restore()
+  })
+
+  it("starts at local end-of-day for 'to' on page 1, passes null on page 2, and excludes newer items", async () => {
+    const toEndMs = new Date(2025, 5, 15, 23, 59, 59, 999).getTime()
+    const inRangeTs = new Date(2025, 5, 15, 12, 0, 0, 0).getTime()
+    const newerTs = new Date(2025, 5, 16, 0, 0, 0, 0).getTime()
+    const olderTs = new Date(2025, 5, 10, 8, 0, 0, 0).getTime()
+
+    const takenDate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [makeItem("newer", newerTs), makeItem("on-to", inRangeTs)],
+        nextPageId: "p2",
+      })
+      .mockResolvedValueOnce({
+        items: [makeItem("older", olderTs)],
+        nextPageId: null,
+      })
+    ;(window as any).gptkApi = { getItemsByTakenDate: takenDate }
+
+    const { messages, restore } = collectMessages()
+    sendCommand("getAllMediaItems", "req-dr-to", {
+      dateRange: { to: "2025-06-15" },
+    })
+    await flush()
+
+    expect(takenDate).toHaveBeenNthCalledWith(1, toEndMs, null, null)
+    expect(takenDate).toHaveBeenNthCalledWith(2, null, null, "p2")
+    expect(findMediaItemsResult(messages)?.data.map((i: any) => i.mediaKey)).toEqual([
+      "on-to",
+      "older",
+    ])
+    restore()
+  })
+
+  it("excludes items before 'from' and stops pagination early without fetching later pages", async () => {
+    const onFromStartMs = new Date(2025, 5, 10, 0, 0, 0, 0).getTime()
+    const afterFromMs = new Date(2025, 5, 11, 10, 0, 0, 0).getTime()
+    const beforeFromMs = new Date(2025, 5, 9, 23, 59, 59, 999).getTime()
+
+    const takenDate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [
+          makeItem("after", afterFromMs),
+          makeItem("on-from", onFromStartMs),
+          makeItem("before", beforeFromMs),
+        ],
+        nextPageId: "should-not-fetch",
+      })
+      .mockResolvedValueOnce({
+        items: [makeItem("never", 1000)],
+        nextPageId: null,
+      })
+    ;(window as any).gptkApi = { getItemsByTakenDate: takenDate }
+
+    const { messages, restore } = collectMessages()
+    sendCommand("getAllMediaItems", "req-dr-from", {
+      dateRange: { from: "2025-06-10" },
+    })
+    await flush()
+
+    expect(takenDate).toHaveBeenCalledTimes(1)
+    expect(findMediaItemsResult(messages)?.data.map((i: any) => i.mediaKey)).toEqual([
+      "after",
+      "on-from",
+    ])
+    restore()
+  })
+
+  it("supports both 'from' and 'to' together across multiple pages", async () => {
+    const toEndMs = new Date(2025, 5, 20, 23, 59, 59, 999).getTime()
+    const mid1 = new Date(2025, 5, 18, 12, 0, 0, 0).getTime()
+    const mid2 = new Date(2025, 5, 12, 12, 0, 0, 0).getTime()
+    const tooOld = new Date(2025, 5, 1, 12, 0, 0, 0).getTime()
+
+    const takenDate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [makeItem("m1", mid1)],
+        nextPageId: "p2",
+      })
+      .mockResolvedValueOnce({
+        items: [makeItem("m2", mid2), makeItem("old", tooOld)],
+        nextPageId: "p3",
+      })
+    ;(window as any).gptkApi = { getItemsByTakenDate: takenDate }
+
+    const { messages, restore } = collectMessages()
+    sendCommand("getAllMediaItems", "req-dr-both", {
+      dateRange: { from: "2025-06-10", to: "2025-06-20" },
+    })
+    await flush()
+
+    expect(takenDate).toHaveBeenCalledTimes(2)
+    expect(takenDate).toHaveBeenNthCalledWith(1, toEndMs, null, null)
+    expect(takenDate).toHaveBeenNthCalledWith(2, null, null, "p2")
+    expect(findMediaItemsResult(messages)?.data.map((i: any) => i.mediaKey)).toEqual([
+      "m1",
+      "m2",
+    ])
+    restore()
+  })
+
+  it("returns an empty result without calling GPTK when 'from' is after 'to'", async () => {
+    const takenDate = vi.fn()
+    ;(window as any).gptkApi = { getItemsByTakenDate: takenDate }
+
+    const { messages, restore } = collectMessages()
+    sendCommand("getAllMediaItems", "req-dr-invalid", {
+      dateRange: { from: "2025-06-20", to: "2025-06-10" },
+    })
+    await flush()
+
+    expect(takenDate).not.toHaveBeenCalled()
+    expect(findMediaItemsResult(messages)?.data).toEqual([])
+    restore()
+  })
+
+  it("skips dateless items when filtering without stopping pagination prematurely", async () => {
+    const validTs = new Date(2025, 5, 15, 12, 0, 0, 0).getTime()
+    const takenDate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [makeItem("zero", 0), makeItem("missing", undefined)],
+        nextPageId: "p2",
+      })
+      .mockResolvedValueOnce({
+        items: [makeItem("valid", validTs)],
+        nextPageId: null,
+      })
+    ;(window as any).gptkApi = { getItemsByTakenDate: takenDate }
+
+    const { messages, restore } = collectMessages()
+    sendCommand("getAllMediaItems", "req-dr-dateless", {
+      dateRange: { from: "2025-06-01" },
+    })
+    await flush()
+
+    expect(takenDate).toHaveBeenCalledTimes(2)
+    expect(findMediaItemsResult(messages)?.data.map((i: any) => i.mediaKey)).toEqual([
+      "valid",
+    ])
+    restore()
+  })
+})

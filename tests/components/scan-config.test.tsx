@@ -96,3 +96,83 @@ describe("ScanConfig — time window toggle", () => {
     expect(screen.queryByText(/Time window:/)).not.toBeInTheDocument()
   })
 })
+
+
+// ============================================================
+// Date range filter — presets, custom inputs, and validation
+// ============================================================
+
+describe("ScanConfig — date range", () => {
+  function expandMoreOptions() {
+    fireEvent.click(screen.getByText(/More options/))
+  }
+
+  it("defaults to 'All' with date inputs hidden", () => {
+    renderConfig()
+    expandMoreOptions()
+    expect(screen.getByRole("button", { name: "All" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    )
+    expect(screen.queryByLabelText("From")).not.toBeInTheDocument()
+    expect(screen.queryByLabelText("To")).not.toBeInTheDocument()
+    expect(screen.getByText("More options")).toBeInTheDocument()
+  })
+
+  it("emits a relative dateRange when a preset button is clicked", () => {
+    const { onSettingsChange } = renderConfig()
+    expandMoreOptions()
+    fireEvent.click(screen.getByRole("button", { name: "1y" }))
+    expect(onSettingsChange).toHaveBeenCalledWith({
+      dateRange: { from: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) },
+    })
+  })
+
+  it("reveals From and To inputs when Custom is clicked and emits changes", () => {
+    const { onSettingsChange } = renderConfig()
+    expandMoreOptions()
+    fireEvent.click(screen.getByRole("button", { name: "Custom" }))
+
+    const fromInput = screen.getByLabelText("From")
+    const toInput = screen.getByLabelText("To")
+    fireEvent.change(fromInput, { target: { value: "2024-01-01" } })
+    expect(onSettingsChange).toHaveBeenCalledWith({
+      dateRange: { from: "2024-01-01", to: undefined },
+    })
+
+    fireEvent.change(toInput, { target: { value: "2024-12-31" } })
+    expect(onSettingsChange).toHaveBeenCalledWith({
+      dateRange: { from: undefined, to: "2024-12-31" },
+    })
+  })
+
+  it("clears dateRange when All is clicked", () => {
+    const { onSettingsChange } = renderConfig({
+      dateRange: { from: "2024-01-01" },
+    })
+    expandMoreOptions()
+    fireEvent.click(screen.getByRole("button", { name: "All" }))
+    expect(onSettingsChange).toHaveBeenCalledWith({ dateRange: undefined })
+  })
+
+  it("shows an error and disables Scan Library when from > to", () => {
+    renderConfig({
+      dateRange: { from: "2025-06-20", to: "2025-06-10" },
+    })
+    expect(
+      screen.getByText("Start date must be on or before end date.")
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole("button", { name: /Scan Library/ })
+    ).toBeDisabled()
+  })
+
+  it("shows the active date range summary in the More options header", () => {
+    renderConfig({
+      dateRange: { from: "2024-01-01", to: "2024-12-31" },
+    })
+    expect(
+      screen.getByText("More options · 2024-01-01 – 2024-12-31")
+    ).toBeInTheDocument()
+  })
+})
