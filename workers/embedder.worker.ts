@@ -18,6 +18,7 @@
 //   { type: "detectionResults", groups: number[][] }
 
 import { ImageEmbedder } from "@mediapipe/tasks-vision";
+import { findUpperTrianglePairs } from "../lib/full-detection-pairs";
 
 let embedder: ImageEmbedder | null = null;
 
@@ -113,6 +114,40 @@ self.addEventListener("message", async (event: MessageEvent) => {
       },
     );
     self.postMessage({ type: "detectionResults", groups });
+  }
+
+  if (type === "detectPairs") {
+    const { flatEmbeddings, n, dim, threshold, startRow, endRow } = data as {
+      flatEmbeddings: Float32Array;
+      n: number;
+      dim: number;
+      threshold: number;
+      startRow: number;
+      endRow: number;
+    };
+
+    const embeddings: Float32Array[] = [];
+    for (let i = 0; i < n; i++) {
+      embeddings.push(flatEmbeddings.subarray(i * dim, (i + 1) * dim));
+    }
+
+    const chunkSize = 128;
+    const allPairs: number[] = [];
+    let processedRows = 0;
+
+    for (let r = startRow; r < endRow; r += chunkSize) {
+      const chunkEnd = Math.min(r + chunkSize, endRow);
+      const chunkPairs = findUpperTrianglePairs(embeddings, r, chunkEnd, threshold);
+      for (let p = 0; p < chunkPairs.length; p++) {
+        allPairs.push(chunkPairs[p]);
+      }
+      processedRows += chunkEnd - r;
+      self.postMessage({ type: "detectionProgress", processedRows });
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+
+    const pairsArr = new Int32Array(allPairs);
+    self.postMessage({ type: "detectPairsResult", pairs: pairsArr }, [pairsArr.buffer]);
   }
 
   if (type === "detectSmart") {

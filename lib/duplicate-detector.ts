@@ -7,6 +7,7 @@
 // 3. Group duplicates using fast community detection (cosine similarity)
 
 import type { GpdMediaItem, DuplicateGroup } from "./types";
+import { buildCommunitiesFromPairs, partitionRowRanges } from "./full-detection-pairs";
 import { buildThumbUrl } from "./photo-url";
 import { StabilityTracker } from "./scan-log";
 import type { ScanLogger } from "./scan-log";
@@ -959,60 +960,92 @@ async function computeEmbeddings(
 async function runCommunityDetectionInWorker(
   embeddings: Float32Array[],
   threshold: number,
-  timestamps: number[],
+  _timestamps: number[],
   workerUrl: string,
   onProgress?: ProgressCallback,
   signal?: AbortSignal,
 ): Promise<number[][]> {
   const n = embeddings.length;
-  if (n === 0) return [];
+  if (n < 2) return [];
   const dim = embeddings[0].length;
 
-  // Pack all embedding rows into one flat buffer for zero-copy transfer
+  // Pack all embedding rows into one flat buffer
   const flat = new Float32Array(n * dim);
   for (let i = 0; i < n; i++) flat.set(embeddings[i], i * dim);
 
-  const worker = new Worker(workerUrl);
+  const numWorkers =
+    n < 256 ? 1 : Math.max(1, Math.min(navigator.hardwareConcurrency ?? 4, 8));
+  const ranges = partitionRowRanges(n, numWorkers);
+  const workers = ranges.map(() => new Worker(workerUrl));
+  const processedByWorker = new Array<number>(ranges.length).fill(0);
+  const collectedPairs: number[] = [];
+  let finished = 0;
 
   return new Promise<number[][]>((resolve, reject) => {
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+      workers.forEach((w) => w.terminate());
+    };
+
     if (signal?.aborted) {
-      worker.terminate();
+      cleanup();
       reject(new DOMException("Aborted", "AbortError"));
       return;
     }
 
     const onAbort = () => {
-      worker.terminate();
+      cleanup();
       reject(new DOMException("Aborted", "AbortError"));
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    worker.onmessage = (e) => {
-      if (e.data.type === "detectionProgress") {
-        onProgress?.({
-          phase: "detecting_duplicates",
-          current: e.data.current,
-          total: e.data.total,
-        });
-      } else if (e.data.type === "detectionResults") {
-        signal?.removeEventListener("abort", onAbort);
-        worker.terminate();
-        resolve(e.data.groups as number[][]);
-      }
-    };
-    worker.onerror = (e) => {
-      signal?.removeEventListener("abort", onAbort);
-      worker.terminate();
-      reject(new Error(e.message ?? "Worker error during community detection"));
-    };
+    workers.forEach((worker, idx) => {
+      const { startRow, endRow } = ranges[idx];
 
-    worker.postMessage(
-      {
-        type: "detect",
-        data: { flatEmbeddings: flat, n, dim, threshold, timestamps },
-      },
-      [flat.buffer],
-    );
+      worker.onmessage = (e) => {
+        if (e.data.type === "detectionProgress") {
+          processedByWorker[idx] = e.data.processedRows as number;
+          const totalProcessed = processedByWorker.reduce((a, b) => a + b, 0);
+          onProgress?.({
+            phase: "detecting_duplicates",
+            current: totalProcessed,
+            total: n,
+          });
+        } else if (e.data.type === "detectPairsResult") {
+          const pairs = e.data.pairs as Int32Array;
+          for (let p = 0; p < pairs.length; p++) {
+            collectedPairs.push(pairs[p]);
+          }
+          finished++;
+          if (finished === workers.length) {
+            cleanup();
+            resolve(buildCommunitiesFromPairs(n, collectedPairs));
+          }
+        }
+      };
+
+      worker.onerror = (e) => {
+        cleanup();
+        reject(new Error(e.message ?? "Worker error during community detection"));
+      };
+
+      const workerFlat =
+        idx === workers.length - 1 ? flat : new Float32Array(flat);
+      worker.postMessage(
+        {
+          type: "detectPairs",
+          data: {
+            flatEmbeddings: workerFlat,
+            n,
+            dim,
+            threshold,
+            startRow,
+            endRow,
+          },
+        },
+        [workerFlat.buffer],
+      );
+    });
   });
 }
 
