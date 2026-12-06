@@ -1,3 +1,4 @@
+import { useState } from "react"
 import Accordion from "@mui/material/Accordion"
 import AccordionDetails from "@mui/material/AccordionDetails"
 import AccordionSummary from "@mui/material/AccordionSummary"
@@ -6,12 +7,20 @@ import Box from "@mui/material/Box"
 import Button from "@mui/material/Button"
 import Paper from "@mui/material/Paper"
 import Slider from "@mui/material/Slider"
+import TextField from "@mui/material/TextField"
 import ToggleButton from "@mui/material/ToggleButton"
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup"
 import Typography from "@mui/material/Typography"
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore"
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded"
 import WarningAmberRoundedIcon from "@mui/icons-material/WarningAmberRounded"
+import {
+  detectDateRangePreset,
+  formatDateRangeSummary,
+  isDateRangeValid,
+  presetToDateRange
+} from "../lib/date-range"
+import type { DateRangePreset } from "../lib/date-range"
 import type { ScanSettings } from "../lib/types"
 
 function formatWindow(sec: number): string {
@@ -35,6 +44,8 @@ export function ScanConfig({
   onStartScan,
   hasGptk,
 }: ScanConfigProps) {
+  const [showCustomDates, setShowCustomDates] = useState(false)
+
   if (!hasGptk) {
     return (
       <Box sx={{ maxWidth: 480, mx: "auto", p: 4 }}>
@@ -44,6 +55,28 @@ export function ScanConfig({
         </Alert>
       </Box>
     )
+  }
+
+  const detectedPreset = detectDateRangePreset(settings.dateRange)
+  const activePreset: DateRangePreset =
+    showCustomDates && detectedPreset === "all" ? "custom" : detectedPreset
+  const showDateInputs = activePreset !== "all" || showCustomDates
+  const rangeValid = isDateRangeValid(settings.dateRange)
+  const rangeSummary = formatDateRangeSummary(settings.dateRange)
+
+  const handleDateChange = (field: "from" | "to", value: string) => {
+    const nextFrom = field === "from" ? value : (settings.dateRange?.from ?? "")
+    const nextTo = field === "to" ? value : (settings.dateRange?.to ?? "")
+    if (!nextFrom && !nextTo) {
+      onSettingsChange({ dateRange: undefined })
+    } else {
+      onSettingsChange({
+        dateRange: {
+          from: nextFrom || undefined,
+          to: nextTo || undefined
+        }
+      })
+    }
   }
 
   return (
@@ -69,6 +102,7 @@ export function ScanConfig({
           fullWidth
           size="large"
           startIcon={<SearchRoundedIcon />}
+          disabled={!rangeValid}
           onClick={onStartScan}
           sx={{ mb: 2 }}>
           Scan Library
@@ -85,7 +119,7 @@ export function ScanConfig({
           }}>
           <AccordionSummary expandIcon={<ExpandMoreIcon />}>
             <Typography variant="body2" color="text.secondary">
-              More options
+              {rangeSummary ? `More options · ${rangeSummary}` : "More options"}
             </Typography>
           </AccordionSummary>
           <AccordionDetails>
@@ -135,6 +169,78 @@ export function ScanConfig({
                 </Typography>
               </Box>
             )}
+
+            <Box sx={{ mb: 3 }}>
+              <Typography variant="body2" fontWeight={500} sx={{ mb: 1 }}>
+                Date range
+              </Typography>
+              <ToggleButtonGroup
+                value={activePreset}
+                exclusive
+                size="small"
+                fullWidth
+                onChange={(_, value: DateRangePreset | null) => {
+                  if (value === null) return
+                  if (value === "all") {
+                    setShowCustomDates(false)
+                    onSettingsChange({ dateRange: undefined })
+                  } else if (value === "custom") {
+                    setShowCustomDates(true)
+                  } else {
+                    setShowCustomDates(false)
+                    onSettingsChange({ dateRange: presetToDateRange(value) })
+                  }
+                }}>
+                <ToggleButton value="all">All</ToggleButton>
+                <ToggleButton value="30d">30d</ToggleButton>
+                <ToggleButton value="6m">6m</ToggleButton>
+                <ToggleButton value="1y">1y</ToggleButton>
+                <ToggleButton value="3y">3y</ToggleButton>
+                <ToggleButton value="custom">Custom</ToggleButton>
+              </ToggleButtonGroup>
+
+              {showDateInputs && (
+                <Box sx={{ display: "flex", gap: 1.5, mt: 1.5 }}>
+                  <TextField
+                    label="From"
+                    type="date"
+                    size="small"
+                    fullWidth
+                    value={settings.dateRange?.from ?? ""}
+                    onChange={(e) => handleDateChange("from", e.target.value)}
+                    InputLabelProps={{ shrink: true }}
+                    inputProps={{ max: settings.dateRange?.to || undefined }}
+                  />
+                  <TextField
+                    label="To"
+                    type="date"
+                    size="small"
+                    fullWidth
+                    value={settings.dateRange?.to ?? ""}
+                    onChange={(e) => handleDateChange("to", e.target.value)}
+                    InputLabelProps={{ shrink: true }}
+                    inputProps={{ min: settings.dateRange?.from || undefined }}
+                  />
+                </Box>
+              )}
+
+              {!rangeValid && (
+                <Typography
+                  variant="caption"
+                  color="error"
+                  sx={{ display: "block", mt: 0.5 }}>
+                  Start date must be on or before end date.
+                </Typography>
+              )}
+
+              <Typography
+                variant="caption"
+                color="text.secondary"
+                sx={{ display: "block", mt: 0.5 }}>
+                Only scan photos taken within this date range. Leave open-ended on
+                either side if needed.
+              </Typography>
+            </Box>
 
             <Box>
               <Typography variant="body2" fontWeight={500} sx={{ mb: 1 }}>

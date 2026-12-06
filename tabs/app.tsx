@@ -33,6 +33,7 @@ import {
 import type { DetectionProgress } from "../lib/duplicate-detector"
 import { selectDefaultKeep } from "../lib/duplicate-detector"
 import { ScanLogger } from "../lib/scan-log"
+import { isDateRangeValid } from "../lib/date-range"
 import theme from "../lib/theme"
 import { APP_ID, DEFAULT_SETTINGS } from "../lib/types"
 import {
@@ -632,6 +633,8 @@ export default function App() {
   }, [settings])
 
   const handleStartScan = useCallback(async () => {
+    if (!isDateRangeValid(settings.dateRange)) return
+
     // Cancel any in-progress scan
     scanAbortRef.current?.abort()
     scanAbortRef.current = new AbortController()
@@ -648,8 +651,12 @@ export default function App() {
         : undefined
     dispatch({ type: "SCAN_STARTED", requestId, hasGptk, accountEmail })
 
+    const dateLog =
+      settings.dateRange?.from || settings.dateRange?.to
+        ? `, dateRange=${settings.dateRange.from ?? "*"}..${settings.dateRange.to ?? "*"}`
+        : ""
     console.log(
-      `[GPD] starting scan: mode=${settings.scanMode}, threshold=${settings.similarityThreshold}`
+      `[GPD] starting scan: mode=${settings.scanMode}, threshold=${settings.similarityThreshold}${dateLog}`
     )
 
     armFetchWatchdog()
@@ -872,7 +879,9 @@ export default function App() {
               gap: 2
             }}>
             <Typography variant="h6" color="text.secondary">
-              No duplicates found in your library.
+              {settings.dateRange?.from || settings.dateRange?.to
+                ? "No duplicates found in the selected date range."
+                : "No duplicates found in your library."}
             </Typography>
             <Button variant="contained" onClick={handleReset}>
               Back to Scan
